@@ -1,0 +1,267 @@
+# Windows stand-in for herdr-agent-usage's `usagebar` (local addition; upstream is macOS/Linux only).
+# Implements the two commands the vendored mods call, with upstream's JSON contract (docs/collect-json-v1.md):
+#   usagebar.ps1 collect --format v1 [--all] --panes <json>
+#   usagebar.ps1 notify --json [--panes <json>]
+# Accounts: Claude Code (claude CLI get_usage) and agy-a/b/c (the agy-<x>.cmd wrappers, `/usage`); agy's own update check is run hidden here.
+# Neither call uses the model. Readings are cached so the panel's 15 s refresh doesn't rerun agy.
+param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Argv)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+$CacheDir = Join-Path $env:LOCALAPPDATA 'agent-usage'
+$CacheFile = Join-Path $CacheDir 'readings.json'
+$NotifyFile = Join-Path $CacheDir 'notified.json'
+$TTL_MS = @{ claude = 60000; agy = 180000 }
+$THRESHOLDS = @(50, 20, 10, 5)
+$null = New-Item -ItemType Directory -Force $CacheDir
+
+$cmd = $Argv[0]
+$opt = @{}
+for ($i = 1; $i -lt $Argv.Count; $i++) {
+  switch ($Argv[$i]) {
+    '--all' { $opt.all = $true }
+    '--json' { $opt.json = $true }
+    '--format' { $opt.format = $Argv[++$i] }
+    '--panes' { $opt.panes = $Argv[++$i] }
+  }
+}
+
+function NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+# Every account this machine has: claude if installed, agy-<x> for each wrapper.
+function Get-Accounts {
+  $list = @()
+  if (Get-Command claude -ErrorAction SilentlyContinue) {
+    $list += @{ id = 'claude'; family = 'claude'; label = 'Claude'; profile = 'claude'; home = (Join-Path $HOME '.claude') }
+  }
+  $bin = Join-Path $env:LOCALAPPDATA 'agy\bin'
+  foreach ($x in 'a', 'b', 'c', 'd', 'e') {
+    $wrapper = Join-Path $bin "agy-$x.cmd"
+    if (-not (Test-Path $wrapper)) { continue }
+    $home_ = Join-Path $env:LOCALAPPDATA "agy-profiles\$x\.gemini"
+    $list += @{ id = "agy-$x"; family = 'agy'; label = "agy-$x"; profile = "agy-$x"; home = $home_; wrapper = $wrapper }
+  }
+  $list
+}
+
+function Read-Json($path) { if (Test-Path $path) { try { Get-Content $path -Raw | ConvertFrom-Json -AsHashtable -DateKind String } catch { @{} } } else { @{} } }
+function Write-JsonAtomic($path, $value) {
+  $tmp = "$path.$PID.tmp"
+  $value | ConvertTo-Json -Depth 10 -Compress | Set-Content $tmp -Encoding utf8
+  Move-Item $tmp $path -Force
+}
+
+# Fetches readings for the given accounts in parallel. A reading is
+# { status, plan, windows:[{group,span,usedPercent,resetsAt}], note, fetchedAtMs }.
+function Fetch-Readings($accounts) {
+  $accounts | ForEach-Object -ThrottleLimit 4 -Parallel {
+    $a = $_
+    $r = @{ id = $a.id; status = 'ok'; plan = $null; windows = @(); note = $null; fetchedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+    function Run($file, [string[]]$arguments, $stdin, $seconds) {
+      $psi = [Diagnostics.ProcessStartInfo]::new($file)
+      foreach ($x in $arguments) { $psi.ArgumentList.Add($x) }
+      $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+      $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+      $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+      $p = [Diagnostics.Process]::Start($psi)
+      $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+      if ($stdin) { $p.StandardInput.WriteLine($stdin) }
+      $p.StandardInput.Close()
+      # On a timeout keep what it printed: a signed-out agy prints its login URL and then waits.
+      if (-not $p.WaitForExit($seconds * 1000)) { try { $p.Kill($true) } catch {}; $null = $p.WaitForExit(3000) }
+      @{ out = $out.Result; err = $err.Result }
+    }
+    try {
+      if ($a.family -eq 'claude') {
+        $req = '{"type":"control_request","request_id":"usagebar","request":{"subtype":"get_usage","skip_behaviors":true}}'
+        $o = Run (Get-Command claude).Source @('-p', '--safe-mode', '--no-session-persistence', '--input-format', 'stream-json',
+          '--output-format', 'stream-json', '--verbose') $req 20
+        $line = ($o.out -split "`n") | Where-Object { $_ -like '*"control_response"*' } | Select-Object -First 1
+        if (-not $line) { throw 'no reply from claude' }
+        $res = ($line | ConvertFrom-Json -AsHashtable -DateKind String).response
+        if ($res.subtype -ne 'success') {
+          if ("$($res.error)" -match '(?i)log ?in|auth') { $r.status = 'needs-login'; $r.note = 'Signed out: run `claude` and `/login`'; return $r }
+          throw "$($res.error)"
+        }
+        $body = $res.response
+        $r.plan = $body.subscription_type
+        $r.windows = @(foreach ($l in @($body.rate_limits.limits)) {
+            if ($null -eq $l.percent) { continue }
+            $span = switch ($l.kind) { 'session' { '5h' } 'weekly_all' { '7d' } default { $null } }
+            if (-not $span) { continue }
+            @{ group = ''; span = $span; usedPercent = [double]($l.percent_precise ?? $l.percent); resetsAt = $l.resets_at }
+          })
+      } else {
+        # agy checks for updates every 15 min by spawning `agy.exe --bg-updater` in a new console,
+        # which Windows shows as a terminal window. When that check is due, mark it done so this
+        # run skips it, and run the same updater here instead, in a hidden console, not waited on.
+        $stamp = Join-Path $a.home 'antigravity-cli\last_check.timestamp'
+        if ((Test-Path (Split-Path $stamp)) -and (-not (Test-Path $stamp) -or ([DateTime]::Now - (Get-Item $stamp).LastWriteTime).TotalMinutes -ge 14)) {
+          if (Test-Path $stamp) { (Get-Item $stamp).LastWriteTime = [DateTime]::Now } else { $null = New-Item -ItemType File $stamp }
+          $u = [Diagnostics.ProcessStartInfo]::new($env:ComSpec)
+          foreach ($x in '/d', '/c', $a.wrapper, '--bg-updater', '--app_data_dir=antigravity-cli', '--gemini_dir=.gemini') { $u.ArgumentList.Add($x) }
+          $u.UseShellExecute = $false; $u.CreateNoWindow = $true
+          try { $null = [Diagnostics.Process]::Start($u) } catch {}
+        }
+        $log = Join-Path ([IO.Path]::GetTempPath()) "usagebar-$($a.id).log"
+        $o = Run $env:ComSpec @('/d', '/c', $a.wrapper, '-p', '/usage', '--output-format', 'json', '--log-file', $log) $null 30
+        Remove-Item $log -ErrorAction SilentlyContinue
+        $line = ($o.out -split "`n") | Where-Object { $_.TrimStart().StartsWith('{') } | Select-Object -First 1
+        if (-not $line) {
+          if ("$($o.out)$($o.err)" -match '(?i)log ?in|sign ?in|authentication') { $r.status = 'needs-login'; $r.note = "Signed out: run ``$($a.id)`` once to sign in"; return $r }
+          throw 'no reply from agy'
+        }
+        $j = $line | ConvertFrom-Json -AsHashtable -DateKind String
+        if ($j.status -ne 'SUCCESS') { throw "agy: $($j.status)" }
+        $r.plan = 'Antigravity'
+        $r.windows = @(foreach ($g in @($j.command.data.groups)) {
+            $group = if ($g.name -like 'Gemini*') { 'gemini' } else { 'claude-gpt' }
+            foreach ($b in @($g.buckets)) {
+              # A limit that does not apply right now (5h once the weekly one is used up) reads as 100% left.
+              if ($b.disabled) { continue }
+              $span = if ($b.window -eq 'weekly') { '7d' } else { $b.window }
+              $reset = if ("$($b.reset_time)" -like '1970*') { $null } else { $b.reset_time }
+              @{ group = $group; span = $span; usedPercent = [math]::Round((1 - $b.remaining_fraction) * 100, 1); resetsAt = $reset }
+            }
+          })
+      }
+    } catch {
+      $r.status = 'unavailable'; $r.note = "$($_.Exception.Message)"
+    }
+    $r
+  }
+}
+
+# Cached readings, refreshing those older than their TTL.
+function Get-Readings($accounts) {
+  $cache = Read-Json $CacheFile
+  $now = NowMs
+  $stale = @($accounts | Where-Object { -not $cache[$_.id] -or ($now - $cache[$_.id].fetchedAtMs) -ge $TTL_MS[$_.family] })
+  if ($stale.Count) {
+    foreach ($r in @(Fetch-Readings $stale)) {
+      # Keep the last good windows when a fetch fails, so a hiccup doesn't blank the panel.
+      if ($r.status -eq 'unavailable' -and $cache[$r.id] -and $cache[$r.id].windows.Count) { $cache[$r.id].fetchFailed = $r.note; $cache[$r.id].fetchedAtMs = $r.fetchedAtMs; continue }
+      $cache[$r.id] = $r
+    }
+    Write-JsonAtomic $CacheFile $cache
+  }
+  $cache
+}
+
+function ResetIn($resetsAt, $nowS) {
+  if (-not $resetsAt) { return '' }
+  $s = [long]$resetsAt - $nowS
+  if ($s -le 0) { return 'now' }
+  $d = [math]::Floor($s / 86400); $h = [math]::Floor(($s % 86400) / 3600); $m = [math]::Floor(($s % 3600) / 60)
+  if ($d -gt 0) { return "${d}d ${h}h" }
+  if ($h -gt 0) { return "${h}h ${m}m" }
+  "${m}m"
+}
+
+function To-Epoch($v) {
+  if (-not $v) { return $null }
+  try { [DateTimeOffset]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture).ToUnixTimeSeconds() } catch { $null }
+}
+
+function Window-Json($w, $slot, $nowS) {
+  $used = [math]::Max(0, [math]::Min(100, [double]$w.usedPercent))
+  $left = [math]::Round(100 - $used)
+  $resets = To-Epoch $w.resetsAt
+  $minutes = if ($w.span -eq '5h') { 300 } else { 10080 }
+  [ordered]@{
+    slot = $slot; tag = $w.span; windowMinutes = $minutes
+    usedPercentage = [math]::Round($used); remainingPercent = $left; displayPercent = $left
+    barFill = [math]::Round($left / 100, 3)
+    band = if ($left -ge 50) { 'high' } elseif ($left -ge 20) { 'mid' } else { 'low' }
+    resetsAt = $resets; resetIn = (ResetIn $resets $nowS); runOut = $null
+  }
+}
+
+function Provider-Json($a, $r, $multiAgy, $nowS) {
+  $slots = 'primary', 'secondary', 'tertiary'
+  $main = @($r.windows | Where-Object { $_.group -in '', 'gemini' } | Sort-Object { if ($_.span -eq '5h') { 0 } else { 1 } })
+  $windows = for ($i = 0; $i -lt $main.Count; $i++) { Window-Json $main[$i] $slots[[math]::Min($i, 2)] $nowS }
+  $note = $r.note
+  # agy's second pool (Claude and GPT inside Antigravity): a note, only once it's been used.
+  $other = @($r.windows | Where-Object { $_.group -eq 'claude-gpt' -and $_.usedPercent -gt 0 } | Sort-Object { if ($_.span -eq '5h') { 0 } else { 1 } })
+  if ($other.Count) {
+    $note = 'Claude/GPT pool: ' + (($other | ForEach-Object {
+          $left = [math]::Round(100 - $_.usedPercent); $in = ResetIn (To-Epoch $_.resetsAt) $nowS
+          "$($_.span) $left% left" + $(if ($in) { " ($in)" } else { '' })
+        }) -join ' · ')
+  }
+  if ($r.fetchFailed) { $note = "last refresh failed: $($r.fetchFailed)" }
+  $status = if ($r.status -eq 'ok' -and -not @($windows).Count) { 'no-data' } else { $r.status }
+  $source = if ($a.family -eq 'claude') { 'claude get_usage' } else { "$($a.id) /usage" }
+  [ordered]@{
+    providerId = $a.id; family = $a.family; label = $a.label
+    groupLabel = if ($a.family -eq 'agy' -and $multiAgy) { 'Antigravity' } else { $null }
+    accountLabel = $a.label; profileId = $a.profile; profileLabel = $a.profile
+    identity = ('~' + $a.home.Substring($HOME.Length) -replace '\\', '/'); account = ''; home = ($a.home -replace '\\', '/')
+    configured = $true; inUse = $true; sameAccountAs = ''
+    planType = if ($r.plan) { (Get-Culture).TextInfo.ToTitleCase("$($r.plan)") } else { $null }
+    source = $source; fetchedAtMs = $r.fetchedAtMs; note = $note
+    status = $status; staleMinutes = $null
+    action = if ($status -eq 'needs-login') { $(if ($a.family -eq 'claude') { 'claude' } else { $a.id }) } else { '' }
+    windows = @($windows); paneActivity = $null
+  }
+}
+
+function Wanted-Families($panesJson) {
+  $panes = @()
+  if ($panesJson -and $panesJson -ne '-') { try { $panes = @($panesJson | ConvertFrom-Json) } catch {} }
+  @($panes | ForEach-Object { if ($_.agent -in 'antigravity', 'agy') { 'agy' } else { $_.agent } } | Select-Object -Unique)
+}
+
+$accounts = @(Get-Accounts)
+switch ($cmd) {
+  'collect' {
+    if ($opt.format -ne 'v1') { [Console]::Error.WriteLine('only --format v1 is supported'); exit 2 }
+    if (-not $opt.panes -or $opt.panes -eq 'null') { [Console]::Error.WriteLine('--panes needs a JSON array'); exit 2 }
+    $families = Wanted-Families $opt.panes
+    $shown = if ($opt.all) { $accounts } else { @($accounts | Where-Object { $_.family -in $families }) }
+    $readings = if ($shown.Count) { Get-Readings $shown } else { @{} }
+    $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $multiAgy = @($shown | Where-Object family -eq 'agy').Count -gt 1
+    $providers = @(foreach ($a in $shown) { if ($readings[$a.id]) { Provider-Json $a $readings[$a.id] $multiAgy $nowS } })
+    [ordered]@{
+      version = 1; generatedAtMs = (NowMs); filter = $(if ($opt.all) { 'all' } else { 'open-panes' })
+      limitPercent = 'remaining'
+      emptyMessage = $(if (-not $opt.all -and -not $shown.Count) { '(no agent panes open)' } else { $null })
+      providers = $providers; apiUsage = @(); lowCachePanes = @(); watchFiles = @(); watchDirs = @()
+    } | ConvertTo-Json -Depth 10 -Compress
+  }
+  'notify' {
+    # Reads the cache only (the panel's collect keeps it fresh); never fetches.
+    $cache = Read-Json $CacheFile
+    $shownBefore = Read-Json $NotifyFile
+    $nowS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $toasts = @()
+    foreach ($a in $accounts) {
+      $r = $cache[$a.id]
+      if (-not $r -or $r.status -ne 'ok') { continue }
+      foreach ($w in @($r.windows | Where-Object { $_.group -in '', 'gemini' })) {
+        $left = [math]::Round(100 - [double]$w.usedPercent)
+        $resets = To-Epoch $w.resetsAt
+        $bucket = @($THRESHOLDS | Where-Object { $left -le $_ } | Sort-Object)[0]
+        if ($null -eq $bucket) { continue }
+        $key = "$($a.id)|$($w.span)|$resets"
+        if ($shownBefore[$key] -and $shownBefore[$key] -le $bucket) { continue }
+        $shownBefore[$key] = $bucket
+        $kind = if ($w.span -eq '5h') { 'Session' } else { 'Weekly' }
+        $in = ResetIn $resets $nowS
+        $toasts += [ordered]@{
+          providerId = $a.id; profileLabel = $a.profile; window = $(if ($w.span -eq '5h') { 'primary' } else { 'secondary' })
+          bucket = $bucket; resetsAt = $resets; level = $(if ($bucket -le 10) { 'error' } else { 'warning' })
+          title = "$kind limit · $($a.label)"
+          body = "$left% remaining" + $(if ($in) { " · resets in $in" } else { '' })
+        }
+      }
+    }
+    # Forget windows that have reset.
+    foreach ($k in @($shownBefore.Keys)) { $t = ($k -split '\|')[2]; if ($t -and [long]$t -lt $nowS) { $shownBefore.Remove($k) } }
+    Write-JsonAtomic $NotifyFile $shownBefore
+    [ordered]@{ version = 1; toasts = $toasts } | ConvertTo-Json -Depth 6 -Compress
+  }
+  default { [Console]::Error.WriteLine("usage: usagebar.ps1 collect|notify"); exit 2 }
+}
