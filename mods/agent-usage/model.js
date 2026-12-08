@@ -17,8 +17,8 @@ export const FAMILIES = {
   kilo: { name: "Kilo Code", icon: "mods/agent-usage/usage.svg", tint: true },
   devin: { name: "Devin", icon: "mods/agent-usage/usage.svg", tint: true },
 };
-// herdr-app program keys that differ from usagebar's agent ids.
-export const AGENT_IDS = { antigravity: "agy", "cursor-agent": "cursor" };
+// herdr-app program keys / agent ids that differ from usagebar's family ids.
+export const AGENT_IDS = { antigravity: "agy", "claude-code": "claude", "cursor-agent": "cursor" };
 
 // Bar colours by the report's colour band.
 export const bandColors = (t) => ({ high: t.ansi2, mid: t.ansi3, low: t.ansi1 });
@@ -41,18 +41,45 @@ export function ago(ms, now) {
   return h < 48 ? `${h}h ago` : `${Math.floor(h / 24)}d ago`;
 }
 
-// The open agent panes, in the shape `--panes` takes. `agents` and `panes`
-// are herdr-app's agents() and panes() lists.
-export function openPanes(agents, panes) {
+// The open agent panes (and live sub-agents under them), in the shape `--panes`
+// takes. `agents`, `panes`, and `terminals` are herdr-app's live lists.
+export function openPanes(agents, panes, terminals = []) {
   const byPane = new Map(panes.map((p) => [p.pane, p]));
-  return agents.map((a) => {
+  const seen = new Set();
+  const out = [];
+  for (const a of agents) {
+    seen.add(a.address);
     const key = a.program?.key ?? a.app ?? "";
     // The pane share names a pane by its tab (or space and tab number when
     // the tab is unnamed); usagebar adds the short terminal address only to
     // tell two panes of one tab apart.
     const label = /^\d+$/.test(a.tab_name ?? "") ? `${a.space_name} ${a.tab_name}` : a.tab_name || a.space_name;
-    return { paneId: a.address, agent: AGENT_IDS[key] ?? key, label, cwd: byPane.get(a.pane)?.cwd ?? null };
-  }).filter((p) => p.agent);
+    const agent = AGENT_IDS[key] ?? key;
+    if (agent) out.push({ paneId: a.address, agent, label, cwd: byPane.get(a.pane)?.cwd ?? null });
+  }
+  const byParent = new Map();
+  for (const k of terminals) {
+    if (!k?.parent || k.state !== "live") continue;
+    const list = byParent.get(k.parent);
+    if (list) list.push(k);
+    else byParent.set(k.parent, [k]);
+  }
+  const queue = agents.map((a) => a.address);
+  while (queue.length) {
+    for (const k of byParent.get(queue.shift()) ?? []) {
+      if (seen.has(k.address)) continue;
+      seen.add(k.address);
+      queue.push(k.address);
+      if (k.program?.shell) continue;
+      const key = k.program?.key ?? k.agent ?? k.report?.app ?? "";
+      const agent = AGENT_IDS[key] ?? key;
+      if (!agent) continue;
+      if (k.program?.agent || k.status || AGENT_IDS[key] || FAMILIES[agent]) {
+        out.push({ paneId: k.address, agent, label: k.name || k.template || k.program?.name || k.address, cwd: k.cwd ?? null });
+      }
+    }
+  }
+  return out;
 }
 
 // Entries shown as rows (a second dir signed into an account already

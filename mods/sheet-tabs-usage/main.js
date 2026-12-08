@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, exec, appHome, notify, agents } from "herdr";
+import { spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, exec, appHome, notify, agents, terminals } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 // Local clone of the shipped sheet-tabs with herdr-agent-usage's additions (see
@@ -11,11 +11,41 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarM
 const USAGE = "usage";
 const TOAST_MS = 15000;
 const USAGE_FAMILY_ICONS = { claude: "icons/claude.svg", agy: "icons/antigravity.svg" };
-// usage: the open agent panes as usagebar's --panes takes them.
-const openAgentPanes = () => agents().map(a => {
-  const key = a.program?.key ?? a.app ?? "";
-  return { paneId: a.address, agent: key === "antigravity" ? "agy" : key, label: a.tab_name || a.space_name, cwd: null };
-}).filter(p => p.agent);
+// usage: the open agent panes (and live sub-agents under them) as usagebar's --panes takes them.
+const USAGE_AGENT_IDS = { antigravity: "agy", "claude-code": "claude", "cursor-agent": "cursor" };
+const openAgentPanes = () => {
+  const list = agents();
+  const seen = new Set();
+  const out = [];
+  for (const a of list) {
+    seen.add(a.address);
+    const key = a.program?.key ?? a.app ?? "";
+    const agent = USAGE_AGENT_IDS[key] ?? key;
+    if (agent) out.push({ paneId: a.address, agent, label: a.tab_name || a.space_name, cwd: null });
+  }
+  const byParent = new Map();
+  for (const k of terminals()) {
+    if (!k?.parent || k.state !== "live") continue;
+    const kids = byParent.get(k.parent);
+    if (kids) kids.push(k);
+    else byParent.set(k.parent, [k]);
+  }
+  const queue = list.map(a => a.address);
+  while (queue.length) {
+    for (const k of byParent.get(queue.shift()) ?? []) {
+      if (seen.has(k.address)) continue;
+      seen.add(k.address);
+      queue.push(k.address);
+      if (k.program?.shell) continue;
+      const key = k.program?.key ?? k.agent ?? k.report?.app ?? "";
+      const agent = USAGE_AGENT_IDS[key] ?? key;
+      if (agent && (k.program?.agent || k.status || USAGE_AGENT_IDS[key])) {
+        out.push({ paneId: k.address, agent, label: k.name || k.template || k.program?.name || k.address, cwd: k.cwd ?? null });
+      }
+    }
+  }
+  return out;
+};
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.

@@ -1,4 +1,4 @@
-# Windows stand-in for herdr-agent-usage's `usagebar` (local addition; upstream is macOS/Linux only).
+﻿# Windows stand-in for herdr-agent-usage's `usagebar` (local addition; upstream is macOS/Linux only).
 # Implements the two commands the vendored mods call, with upstream's JSON contract (docs/collect-json-v1.md):
 #   usagebar.ps1 collect --format v1 [--all] --panes <json>
 #   usagebar.ps1 notify --json [--panes <json>]
@@ -210,7 +210,11 @@ function Provider-Json($a, $r, $multiAgy, $nowS) {
 function Wanted-Families($panesJson) {
   $panes = @()
   if ($panesJson -and $panesJson -ne '-') { try { $panes = @($panesJson | ConvertFrom-Json) } catch {} }
-  @($panes | ForEach-Object { if ($_.agent -in 'antigravity', 'agy') { 'agy' } else { $_.agent } } | Select-Object -Unique)
+  @($panes | ForEach-Object {
+    if ($_.agent -in 'antigravity', 'agy') { 'agy' }
+    elseif ($_.agent -eq 'claude-code') { 'claude' }
+    else { $_.agent }
+  } | Select-Object -Unique)
 }
 
 $accounts = @(Get-Accounts)

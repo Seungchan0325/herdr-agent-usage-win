@@ -24,6 +24,10 @@ Windows adaptation and UI polish of the Agent Usage panel mod for [Herdr](https:
 3. **Herdr `0.1.20` `sheet-tabs` integration (`mods/sheet-tabs-usage/`)**
    - Cloned from Herdr's shipped `sheet-tabs` (`0.1.20`) with the **Usage** panel button, `open-usage` command, and `usagebar.ps1 notify --json` toast polling.
 
+4. **Live sub-agent detection in `Open panes` (`mods/agent-usage/`, `mods/sheet-tabs-usage/`)**
+   - Upstream only inspected `agents()` (which only includes agents that have a pane).
+   - Also walks live descendant sub-agents (`terminals()` with `state === "live"` and `parent` under an open agent, matching Herdr's Agents sidebar) so helper sub-agents (e.g. `claude-core`, `claude-ui`) are included in the **Open panes** filter and toast polling.
+
 ## Structure
 
 - `mods/agent-usage/` — Agent Usage right-side panel mod + Windows `usagebar.ps1`
