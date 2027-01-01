@@ -70,26 +70,27 @@ export default class AgentUsage extends View {
     cx.timer.every(WATCH_DEBOUNCE_MS, (cx) => this.pumpWatch(cx));
   }
 
-  usagebar(args) {
+  usagebar(args, manual) {
     // Local change: Windows has no usagebar build; usagebar.ps1 next to this file speaks the same v1 JSON.
     if (window()?.platform === "windows" || /^[A-Za-z]:[\\/]/.test(appHome())) {
-      return exec("pwsh", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${appHome()}/mods/agent-usage/usagebar.ps1`, ...args], { timeout: 90000 });
+      return exec("pwsh", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${appHome()}/mods/agent-usage/usagebar.ps1`, ...args, ...(manual ? ["--refresh-codex"] : [])], { timeout: 90000 });
     }
     return exec("/usr/bin/env", [`HERDR_PLUGIN_CONFIG_DIR=${this.paths.configDir}`, this.paths.binary, ...args]);
   }
 
   // A filter change invalidates a collect. A slow same-selection refresh still
   // publishes, then the single queued rerun runs from finally.
-  refresh(cx) {
+  refresh(cx, manual = false) {
     const token = this.generation;
-    if (this.busy) { this.rerun = true; return; }
+    if (this.busy) { this.rerun = true; if (manual) this.pendingManual = true; return; }
+    this.pendingManual = false;
     this.busy = true; this.rerun = false;
     const wantAll = this.all;
     const panesArg = JSON.stringify(openPanes(agents(), panes(), terminals()));
     cx.spawn(async (cx) => {
       let stale = () => token !== this.generation || wantAll !== this.all;
       try {
-        const r = await this.usagebar(["collect", "--format", "v1", ...(wantAll ? ["--all"] : []), "--panes", panesArg]);
+        const r = await this.usagebar(["collect", "--format", "v1", ...(wantAll ? ["--all"] : []), "--panes", panesArg], manual);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `usagebar exited ${r.code}`);
         const report = JSON.parse(r.stdout);
         if (report.version !== 1) throw new Error(`unsupported usagebar report version ${report.version}`);
@@ -101,7 +102,7 @@ export default class AgentUsage extends View {
         this.error = errorText(e?.message ?? e, this.paths.binary, home());
       } finally {
         this.busy = false;
-        if (this.rerun) this.refresh(cx);
+        if (this.rerun) this.refresh(cx, this.pendingManual);
         else this.pumpWatch(cx);
         cx.notify();
       }
@@ -214,7 +215,7 @@ export default class AgentUsage extends View {
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_mouse_down("left", () => this.handle.focus())
-      .on_key_down((e, cx) => { if (e.key === "r") { this.refresh(cx); cx.stop_propagation(); } })
+      .on_key_down((e, cx) => { if (e.key === "r") { this.refresh(cx, true); cx.stop_propagation(); } })
       .child(this.header(t, count, bare, cx))
       .when(Boolean(this.error), (el) => el.child(div().px(14).py(6).text_size(11.5).text_color(t.ansi1).border_b(1).border_color(t.border).child(this.error)))
       .child(count === 0 ? this.empty(t) : v_flex().id("agent-usage-list").flex_1().min_h(0).overflow_y_scrollbar()
@@ -351,7 +352,7 @@ export default class AgentUsage extends View {
         .child(seg("view-full", "Full", !this.compact, (_e, cx) => this.setCompact(false, cx)))
         .child(seg("view-compact", "Compact", this.compact, (_e, cx) => this.setCompact(true, cx))))
       .child(h_flex().id("refresh").h(26).px(10).gap(6).items_center().rounded(7).bg(t.raised).text_size(12).text_color(t.foreground)
-        .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx))
+        .cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.refresh(cx, true))
         .child(div().text_color(this.busy ? t.dim : t.foreground).child("Refresh"))
         .child(div().font_family(monoFont()).text_size(11).text_color(t.dim).child("r")));
   }
