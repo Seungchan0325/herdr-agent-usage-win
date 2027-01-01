@@ -20,6 +20,7 @@ $opt = @{}
 for ($i = 1; $i -lt $Argv.Count; $i++) {
   switch ($Argv[$i]) {
     '--all' { $opt.all = $true }
+    '--refresh-codex' { $opt.refreshCodex = $true }
     '--json' { $opt.json = $true }
     '--format' { $opt.format = $Argv[++$i] }
     '--panes' { $opt.panes = $Argv[++$i] }
@@ -58,6 +59,7 @@ function Write-JsonAtomic($path, $value) {
 # Fetches readings for the given accounts in parallel. A reading is
 # { status, plan, windows:[{group,span,usedPercent,resetsAt}], note, fetchedAtMs }.
 function Fetch-Readings($accounts) {
+  $manual = [bool]$opt.refreshCodex
   $accounts | ForEach-Object -ThrottleLimit 4 -Parallel {
     $a = $_
     $r = @{ id = $a.id; status = 'ok'; plan = $null; windows = @(); note = $null; fetchedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -77,6 +79,54 @@ function Fetch-Readings($accounts) {
     }
     try {
       if ($a.family -eq 'codex') {
+        # Only explicit refreshes start the CLI. Polling stays local.
+        if ($using:manual) {
+          try {
+            $cli = Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            $exe = if ($cli) { $cli.Source } else { Join-Path $HOME 'AppData/Local/Programs/OpenAI/Codex/bin/codex.exe' }
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe, 'app-server')
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardInput = $psi.RedirectStandardOutput = $psi.RedirectStandardError = $true
+            $p = [Diagnostics.Process]::Start($psi)
+            try {
+              $err = $p.StandardError.ReadToEndAsync()
+              $timer = [Diagnostics.Stopwatch]::StartNew()
+              function Receive-CodexReply($id) {
+                while ($timer.ElapsedMilliseconds -lt 10000) {
+                  $line = $p.StandardOutput.ReadLineAsync()
+                  if (!$line.Wait([int][math]::Max(1L,10000 - $timer.ElapsedMilliseconds)) -or $null -eq $line.Result) { break }
+                  try { $msg = $line.Result | ConvertFrom-Json -AsHashtable } catch { continue }
+                  if ($msg.id -ne $id) { continue }
+                  if ($msg.error) { throw 'Codex request failed' }
+                  return $msg.result
+                }
+                throw 'Codex did not respond'
+              }
+              $p.StandardInput.WriteLine('{"id":1,"method":"initialize","params":{"clientInfo":{"name":"herdr_usage","version":"1.0"}}}')
+              $null = Receive-CodexReply 1
+              $p.StandardInput.WriteLine('{"method":"initialized"}')
+              $p.StandardInput.WriteLine('{"id":2,"method":"account/rateLimits/read"}')
+              $reply = Receive-CodexReply 2
+              $limits = $reply.rateLimitsByLimitId.codex ?? $reply.rateLimits
+              $r.windows = @(foreach ($w in $limits.primary, $limits.secondary) {
+                if ($null -eq $w.usedPercent -or $w.windowDurationMins -notin 300,10080) { continue }
+                @{ group = ''; span = $(if ($w.windowDurationMins -eq 300) { '5h' } else { '7d' })
+                  usedPercent = [double]$w.usedPercent
+                  resetsAt = $(if ($w.resetsAt) { [DateTimeOffset]::FromUnixTimeSeconds($w.resetsAt).ToString('o') }) }
+              })
+              if (!$r.windows.Count) { throw 'No Codex limits' }
+              $r.plan = $limits.planType
+              $r.live = $true
+              $r.sampleMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+              $r.note = 'Codex API ' + [datetime]::Now.ToString('MM-dd HH:mm:ss')
+              return $r
+            } finally {
+              try { $p.StandardInput.Close() } catch {}
+              if (!$p.WaitForExit(500)) { try { $p.Kill($true) } catch {} }
+              $p.Dispose()
+            }
+          } catch { $r.refreshFailed = $true }
+        }
         # Bound disk reads even when long conversations produce very large logs.
         $root = Join-Path $a.home 'sessions'
         $files = foreach ($day in 0..7) {
@@ -117,6 +167,8 @@ function Fetch-Readings($accounts) {
         }
         if (!$r.windows.Count) { $r.status = 'no-data'; $r.note = 'No recent Codex limits' }
         else { $r.note = 'Session snapshot ' + [DateTimeOffset]::FromUnixTimeMilliseconds($latest).ToLocalTime().ToString('MM-dd HH:mm') }
+        $r.sampleMs = $latest
+        if ($r.refreshFailed) { $r.note = 'Live refresh failed · ' + $r.note }
         return $r
       }
       if ($a.family -eq 'claude') {
@@ -183,9 +235,19 @@ function Fetch-Readings($accounts) {
 function Get-Readings($accounts) {
   $cache = Read-Json $CacheFile
   $now = NowMs
-  $stale = @($accounts | Where-Object { -not $cache[$_.id] -or ($now - $cache[$_.id].fetchedAtMs) -ge $TTL_MS[$_.family] })
+  $stale = @($accounts | Where-Object { ($opt.refreshCodex -and $_.id -eq 'codex') -or -not $cache[$_.id] -or ($now - $cache[$_.id].fetchedAtMs) -ge $TTL_MS[$_.family] })
   if ($stale.Count) {
     foreach ($r in @(Fetch-Readings $stale)) {
+      # A background poll must not replace a live reading with an older session.
+      $previous = $cache[$r.id]
+      if ($r.id -eq 'codex' -and $previous.live -and !$r.live -and $previous.sampleMs -ge $r.sampleMs) {
+        $previous.windows = @($previous.windows | Where-Object { !$_.resetsAt -or (To-Epoch $_.resetsAt) -gt ($now / 1000) })
+        if ($previous.windows.Count) {
+          $previous.fetchedAtMs = $now
+          if ($r.refreshFailed) { $previous.fetchFailed = 'Showing previous Codex API reading' }
+          continue
+        }
+      }
       # Keep the last good windows when a fetch fails, so a hiccup doesn't blank the panel.
       if ($r.status -eq 'unavailable' -and $cache[$r.id] -and $cache[$r.id].windows.Count) { $cache[$r.id].fetchFailed = $r.note; $cache[$r.id].fetchedAtMs = $r.fetchedAtMs; continue }
       $cache[$r.id] = $r
@@ -239,7 +301,7 @@ function Provider-Json($a, $r, $multiAgy, $nowS) {
   }
   if ($r.fetchFailed) { $note = "last refresh failed: $($r.fetchFailed)" }
   $status = if ($r.status -eq 'ok' -and -not @($windows).Count) { 'no-data' } else { $r.status }
-  $source = if ($a.family -eq 'codex') { 'Codex sessions' } elseif ($a.family -eq 'claude') { 'claude get_usage' } else { "$($a.id) /usage" }
+  $source = if ($r.live) { 'Codex app-server' } elseif ($a.family -eq 'codex') { 'Codex sessions' } elseif ($a.family -eq 'claude') { 'claude get_usage' } else { "$($a.id) /usage" }
   [ordered]@{
     providerId = $a.id; family = $a.family; label = $a.label
     groupLabel = if ($a.family -eq 'agy' -and $multiAgy) { 'Antigravity' } else { $null }
