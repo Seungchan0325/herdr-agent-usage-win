@@ -2,7 +2,7 @@
 # Implements the two commands the vendored mods call, with upstream's JSON contract (docs/collect-json-v1.md):
 #   usagebar.ps1 collect --format v1 [--all] --panes <json>
 #   usagebar.ps1 notify --json [--panes <json>]
-# Accounts: Claude Code (claude CLI get_usage) and agy-a/b/c (the agy-<x>.cmd wrappers, `/usage`); agy's own update check is run hidden here.
+# Accounts: Codex (local session limits), Claude Code (get_usage), and agy wrappers (/usage).
 # Neither call uses the model. Readings are cached so the panel's 15 s refresh doesn't rerun agy.
 param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Argv)
 $ErrorActionPreference = 'Stop'
@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $CacheDir = Join-Path $env:LOCALAPPDATA 'agent-usage'
 $CacheFile = Join-Path $CacheDir 'readings.json'
 $NotifyFile = Join-Path $CacheDir 'notified.json'
-$TTL_MS = @{ claude = 60000; agy = 180000 }
+$TTL_MS = @{ codex = 30000; claude = 60000; agy = 180000 }
 $THRESHOLDS = @(50, 20, 10, 5)
 $null = New-Item -ItemType Directory -Force $CacheDir
 
@@ -28,9 +28,13 @@ for ($i = 1; $i -lt $Argv.Count; $i++) {
 
 function NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
 
-# Every account this machine has: claude if installed, agy-<x> for each wrapper.
+# Discover configured accounts.
 function Get-Accounts {
   $list = @()
+  $dir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+  if (Test-Path -LiteralPath (Join-Path $dir 'sessions')) {
+    $list += @{ id = 'codex'; family = 'codex'; label = 'Codex'; profile = 'codex'; home = $dir }
+  }
   if (Get-Command claude -ErrorAction SilentlyContinue) {
     $list += @{ id = 'claude'; family = 'claude'; label = 'Claude'; profile = 'claude'; home = (Join-Path $HOME '.claude') }
   }
@@ -72,6 +76,49 @@ function Fetch-Readings($accounts) {
       @{ out = $out.Result; err = $err.Result }
     }
     try {
+      if ($a.family -eq 'codex') {
+        # Bound disk reads even when long conversations produce very large logs.
+        $root = Join-Path $a.home 'sessions'
+        $files = foreach ($day in 0..7) {
+          $path = Join-Path $root ([datetime]::Now.AddDays(-$day).ToString('yyyy/MM/dd', [cultureinfo]::InvariantCulture))
+          Get-ChildItem -LiteralPath $path -Filter '*.jsonl' -File -ErrorAction SilentlyContinue
+        }
+        $latest = 0
+        foreach ($file in ($files | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 8)) {
+          try {
+            $stream = [IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
+            try {
+              $stream.Position = [math]::Max(0L, $stream.Length - 512KB)
+              $reader = [IO.StreamReader]::new($stream)
+              try { $lines = $reader.ReadToEnd().Split([char]10) } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+          } catch { continue }
+          for ($i = $lines.Length - 1; $i -ge 0; $i--) {
+            if (!$lines[$i].Contains('"token_count"')) { continue }
+            try {
+              $event = $lines[$i] | ConvertFrom-Json -AsHashtable -DateKind String
+              $limits = $event.payload.rate_limits
+              if ($event.payload.type -ne 'token_count' -or !$limits -or ($limits.limit_id -and $limits.limit_id -ne 'codex')) { continue }
+              $stamp = [DateTimeOffset]::Parse($event.timestamp).ToUnixTimeMilliseconds()
+              if ($stamp -le $latest) { break }
+              $windows = @(foreach ($w in $limits.primary, $limits.secondary) {
+                if ($null -eq $w.used_percent -or $w.window_minutes -notin 300,10080) { continue }
+                if ($w.resets_at -and $w.resets_at -le ($r.fetchedAtMs / 1000)) { continue }
+                @{ group = ''; span = $(if ($w.window_minutes -eq 300) { '5h' } else { '7d' })
+                  usedPercent = [double]$w.used_percent
+                  resetsAt = $(if ($w.resets_at) { [DateTimeOffset]::FromUnixTimeSeconds($w.resets_at).ToString('o') }) }
+              })
+              $latest = $stamp
+              $r.windows = $windows
+              $r.plan = $limits.plan_type
+              break
+            } catch { continue }
+          }
+        }
+        if (!$r.windows.Count) { $r.status = 'no-data'; $r.note = 'No recent Codex limits' }
+        else { $r.note = 'Session snapshot ' + [DateTimeOffset]::FromUnixTimeMilliseconds($latest).ToLocalTime().ToString('MM-dd HH:mm') }
+        return $r
+      }
       if ($a.family -eq 'claude') {
         $req = '{"type":"control_request","request_id":"usagebar","request":{"subtype":"get_usage","skip_behaviors":true}}'
         $o = Run (Get-Command claude).Source @('-p', '--safe-mode', '--no-session-persistence', '--input-format', 'stream-json',
@@ -192,12 +239,12 @@ function Provider-Json($a, $r, $multiAgy, $nowS) {
   }
   if ($r.fetchFailed) { $note = "last refresh failed: $($r.fetchFailed)" }
   $status = if ($r.status -eq 'ok' -and -not @($windows).Count) { 'no-data' } else { $r.status }
-  $source = if ($a.family -eq 'claude') { 'claude get_usage' } else { "$($a.id) /usage" }
+  $source = if ($a.family -eq 'codex') { 'Codex sessions' } elseif ($a.family -eq 'claude') { 'claude get_usage' } else { "$($a.id) /usage" }
   [ordered]@{
     providerId = $a.id; family = $a.family; label = $a.label
     groupLabel = if ($a.family -eq 'agy' -and $multiAgy) { 'Antigravity' } else { $null }
     accountLabel = $a.label; profileId = $a.profile; profileLabel = $a.profile
-    identity = ('~' + $a.home.Substring($HOME.Length) -replace '\\', '/'); account = ''; home = ($a.home -replace '\\', '/')
+    identity = ($a.home -replace ('^' + [regex]::Escape($HOME)), '~' -replace '\\', '/'); account = ''; home = ($a.home -replace '\\', '/')
     configured = $true; inUse = $true; sameAccountAs = ''
     planType = if ($r.plan) { (Get-Culture).TextInfo.ToTitleCase("$($r.plan)") } else { $null }
     source = $source; fetchedAtMs = $r.fetchedAtMs; note = $note
@@ -213,6 +260,7 @@ function Wanted-Families($panesJson) {
   @($panes | ForEach-Object {
     if ($_.agent -in 'antigravity', 'agy') { 'agy' }
     elseif ($_.agent -eq 'claude-code') { 'claude' }
+    elseif ($_.agent -in 'codex-cli', 'openai-codex') { 'codex' }
     else { $_.agent }
   } | Select-Object -Unique)
 }
